@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.opentmf.util</groupId>
   <artifactId>opentmf-db-lock-service</artifactId>
-  <version>3.1.1-SNAPSHOT</version>
+  <version>3.2.0-SNAPSHOT</version>
   <name>opentmf-db-lock-service</name>
 
   <description>
@@ -40,21 +40,21 @@
     <maven.compiler.source>${java.version}</maven.compiler.source>
     <maven.compiler.target>${java.version}</maven.compiler.target>
 
-    <spring-boot.version>4.2.0</spring-boot.version>
+    <spring-boot.version>4.2.1</spring-boot.version>
     <archunit.version>1.5.1</archunit.version>
     <system-stubs-jupiter.version>2.1.8</system-stubs-jupiter.version>
 
     <jacoco-maven-plugin.version>0.8.16</jacoco-maven-plugin.version>
     <sonar-plugin.version>5.9.0.7382</sonar-plugin.version>
-    <maven-surefire-plugin.version>3.6.1</maven-surefire-plugin.version>
-    <maven-failsafe-plugin.version>3.6.1</maven-failsafe-plugin.version>
-    <maven-source-plugin.version>3.4.0</maven-source-plugin.version>
+    <maven-surefire-plugin.version>3.7.0</maven-surefire-plugin.version>
+    <maven-failsafe-plugin.version>3.7.0</maven-failsafe-plugin.version>
+    <maven-source-plugin.version>3.5.0</maven-source-plugin.version>
     <maven-javadoc-plugin.version>3.12.0</maven-javadoc-plugin.version>
     <maven-deploy-plugin.version>3.2.0</maven-deploy-plugin.version>
     <maven-resources-plugin.version>3.5.0</maven-resources-plugin.version>
     <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
     <maven-release-plugin.version>3.3.1</maven-release-plugin.version>
-    <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
+    <maven-enforcer-plugin.version>3.8.0</maven-enforcer-plugin.version>
     <maven-gpg-plugin.version>3.2.8</maven-gpg-plugin.version>
     <central-publishing-maven-plugin.version>0.12.0</central-publishing-maven-plugin.version>
 
@@ -91,6 +91,13 @@
     </dependency>
 
     <!-- Optional dependencies -->
+    <!-- The lock meters. A consumer that has Micrometer brings it itself; one that has not links
+         none of the classes that use it. -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-core</artifactId>
+      <optional>true</optional>
+    </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-configuration-processor</artifactId>
@@ -106,6 +113,11 @@
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-micrometer-metrics</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>
@@ -229,7 +241,7 @@
                   <version>[17,18)</version>
                 </requireJavaVersion>
                 <requireMavenVersion>
-                  <version>[3.9,3.10)</version>
+                  <version>[3.10.2,3.11)</version>
                 </requireMavenVersion>
               </rules>
             </configuration>

@@ -125,6 +125,52 @@ A renewal sets `DB_LOCK.created_on` to the time of the renewal, so the `lock_acq
 
 The re-read under the row's write lock is taken with a no-op `update DB_LOCK … where id = ?`, so since 3.1.0 a waiter's stale-lock reclaim and the startup sweep issue an `UPDATE` on `DB_LOCK`, which 3.0.x never did. A database user that was granted only `SELECT`, `INSERT` and `DELETE` on `DB_LOCK` needs `UPDATE` too; a user that created the tables itself (`create-tables: true`) owns them and has it already. Without it, a crashed holder's lock is never reclaimed: each `acquireLock` of that lock type ends in `DbLockTimeoutException` until the row is deleted by hand, and `renewLock` fails with a `DbLockException`.
 
+## Metrics (3.2.0+)
+
+Where the application has a Micrometer `MeterRegistry` (Spring Boot provides one as soon as its metrics are on the class path), the locks are on it, with nothing to configure:
+
+| Meter | Prometheus | Tags beside `lock` | What it says |
+|-------|------------|--------------------|--------------|
+| `opentmf.db.lock.held` (timer) | `opentmf_db_lock_held_seconds_{count,sum,max}` | `outcome` = `released`, `expired` | How long this instance held a lock, renewals included. |
+| `opentmf.db.lock.held.age` (gauge) | `opentmf_db_lock_held_age_seconds` | | How long this instance has held the lock it holds now; 0 when it holds none. A lock kept alive by renewals and never released shows here and nowhere else. |
+| `opentmf.db.lock.wait` (timer) | `opentmf_db_lock_wait_seconds_{count,sum,max}` | | How long the callers that got the lock had waited. Its count is how often the lock was got. |
+| `opentmf.db.lock.refused` (counter) | `opentmf_db_lock_refused_total` | `reason` = `timeout`, `interrupted`, `error` | Calls of `acquireLock` that gave up without the lock: one for a call, however often it polled. |
+| `opentmf.db.lock.expired` (counter) | `opentmf_db_lock_expired_total` | `cleared_by` = `holder`, `reclaim` | Locks that ran out without their release. `holder`: the instance is alive, but its work outlasted the `lock-hold-timeout`. `reclaim`: a waiting or a starting instance removed the lock, so its holder had most likely crashed or hung. |
+
+- **`lock` is the name of the `LockType`** (`BPMN`, `CATALOG`, `LOCK_X`, `LOCK_Y`, `LOCK_Z`), and every other tag value is in the table. That makes 15 series for a lock type and at most 75 for an instance. A lock type's series appear, at zero, when the instance first deals with a lock of that type; an instance that takes no lock adds none.
+- **An expiry is counted once in the cluster**, by the instance that removed the lock. A hold is recorded only by the instance that had taken the lock, so the hold of a crashed instance is not recorded; its expiry is counted.
+- **No statement is added.** The figures come from what the lock protocol already knows and from the JVM's monotonic clock. A registry that fails costs figures, never a lock.
+- **To switch them off**, use Spring Boot's own property: `management.metrics.enable.opentmf.db.lock: false`.
+- **Without Micrometer, or without a registry, nothing changes.** `micrometer-core` is an optional dependency, which an application does not inherit. An application with several registries needs a primary one, which is what Spring Boot's composite is; with several and no primary one there are no lock meters.
+
+### Alerting on the lock meters
+
+Add the label that names the service in your set-up (`application`, `job`, …) to each `by (lock)`.
+
+**A job that never gets its lock.** A refusal alone is normal: with two instances, the one that comes second is refused while the first does the work. What matters is a lock that was refused while no instance got it:
+
+```promql
+sum by (lock) (increase(opentmf_db_lock_refused_total[30m])) > 0
+unless on (lock)
+count by (lock) (
+  increase(opentmf_db_lock_wait_seconds_count[30m]) > 0
+  or (opentmf_db_lock_wait_seconds_count > 0 unless opentmf_db_lock_wait_seconds_count offset 30m)
+)
+```
+
+Choose a period longer than the longest regular hold of the lock: while one long run holds it, nobody else gets it either.
+
+**A lock that ran out without its release.**
+
+```promql
+increase(opentmf_db_lock_expired_total[15m]) > 0
+or (opentmf_db_lock_expired_total > 0 unless opentmf_db_lock_expired_total offset 15m)
+```
+
+The second line of this expression, like the `or` of the one above, is for a count that is already 1 when Prometheus first sees the series. An expiry found by the startup sweep, or by an instance's very first try for the lock, is there from the first scrape on, and `increase()` sees no step in it.
+
+**A holder that is stuck but still renews:** `opentmf_db_lock_held_age_seconds > 900`, with a limit above the longest regular hold.
+
 ## Supported Databases
 
 Starting with version 2.2.0, the library ships creation scripts for the following dialects and auto-detects the active one from `DatabaseMetaData.getDatabaseProductName()`:

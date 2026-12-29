@@ -7,6 +7,10 @@ import org.opentmf.db.lock.dialect.DialectDetector;
 import org.opentmf.db.lock.exception.DbLockException;
 import org.opentmf.db.lock.exception.DbLockLostException;
 import org.opentmf.db.lock.exception.DbLockTimeoutException;
+import org.opentmf.db.lock.metrics.LockMetrics;
+import org.opentmf.db.lock.metrics.LockMetrics.ClearedBy;
+import org.opentmf.db.lock.metrics.LockMetrics.HoldEnd;
+import org.opentmf.db.lock.metrics.LockMetrics.Refusal;
 import org.opentmf.db.lock.model.AcquiredLock;
 import org.opentmf.db.lock.model.LatestLock;
 import org.opentmf.db.lock.model.LockType;
@@ -19,6 +23,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -29,7 +34,9 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -43,18 +50,39 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
   private final JdbcTemplate jdbcTemplate;
   private final DurationHelper lockHelper;
   private final Dialect configuredDialect;
+  private final LockMetrics metrics;
+  private final AtomicBoolean metricsFailed = new AtomicBoolean();
 
   /** Resolved once, from the first connection that needs them. */
   private final AtomicReference<AgeQueries> ageQueries = new AtomicReference<>();
 
   public DbLockServiceImpl(JdbcTemplate jdbcTemplate, DbLockProperties dbLockProperties) {
+    this(jdbcTemplate, dbLockProperties, LockMetrics.NONE);
+  }
+
+  /**
+   * @param metrics what the locks are reported to.
+   * @since 3.2.0
+   */
+  public DbLockServiceImpl(JdbcTemplate jdbcTemplate, DbLockProperties dbLockProperties,
+      LockMetrics metrics) {
     this.jdbcTemplate = jdbcTemplate;
     lockHelper = new DurationHelper(dbLockProperties);
     configuredDialect = dbLockProperties.getDialect();
+    this.metrics = metrics;
+    report(m -> m.heldAgeFrom(this::heldAgeSeconds));
   }
 
   /** The armed hold-timeout of every lock this instance holds. */
   private final Map<AcquiredLock, HoldTimeout> holdTimeouts = new ConcurrentHashMap<>();
+
+  /**
+   * When this instance took each lock it holds, by {@link System#nanoTime()}. Unlike the entry in
+   * {@link #holdTimeouts}, which a renewal takes out while it talks to the database, an entry
+   * stays from the acquisition to the end of the hold; whoever removes it reports the hold, so it
+   * is reported once.
+   */
+  private final Map<AcquiredLock, Long> heldSince = new ConcurrentHashMap<>();
 
   private final ScheduledThreadPoolExecutor holdTimeoutScheduler = newHoldTimeoutScheduler();
 
@@ -174,12 +202,33 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
 
   @Override
   public AcquiredLock acquireLock(LockType lockType, String lockVersion) throws DbLockException {
+    report(m -> m.requested(lockType));
+    long askedAt = System.nanoTime();
+    try {
+      AcquiredLock acquiredLock = waitForLock(lockType, lockVersion);
+      report(m -> m.acquired(lockType, since(askedAt)));
+      return acquiredLock;
+    } catch (DbLockException | RuntimeException e) {
+      report(m -> m.refused(lockType, refusal(e)));
+      throw e;
+    }
+  }
+
+  private static Refusal refusal(Exception e) {
+    if (e instanceof DbLockTimeoutException) {
+      return Refusal.TIMEOUT;
+    }
+    return e.getCause() instanceof InterruptedException ? Refusal.INTERRUPTED : Refusal.ERROR;
+  }
+
+  private AcquiredLock waitForLock(LockType lockType, String lockVersion) throws DbLockException {
     log.debug("Attempting to acquire lock for lockType = {}, and lockVersion = {}",
         lockType, lockVersion);
     long t0 = System.currentTimeMillis();
     while (true) {
       AcquiredLock acquiredLock = tryToLock(lockType, lockVersion);
       if (acquiredLock != null) {
+        heldSince.put(acquiredLock, System.nanoTime());
         armHoldTimeout(acquiredLock);
         log.debug("Acquired lock id = {} for lockType = {}, and lockVersion = {}.",
             acquiredLock.getLockId(), lockType, lockVersion);
@@ -225,13 +274,63 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
 
   @Override
   public void releaseLock(AcquiredLock lock, boolean updateLatestLock) throws DbLockException {
+    boolean removed = removeLock(lock, updateLatestLock);
+    cancelHoldTimeout(lock);
+    reportEndOfHold(lock, removed ? HoldEnd.RELEASED : HoldEnd.EXPIRED);
+  }
+
+  /** @return whether this call removed the lock; {@code false} when it was already gone */
+  private boolean removeLock(AcquiredLock lock, boolean updateLatestLock) throws DbLockException {
     try {
-      JdbcHelper.inTransaction(jdbcTemplate, conn -> release(conn, lock, updateLatestLock));
+      return JdbcHelper.inTransaction(jdbcTemplate, conn -> release(conn, lock, updateLatestLock));
     } catch (SQLException e) {
       log.warn("Failed to release lock id={}, type={}", lock.getLockId(), lock.getLockType(), e);
       throw new DbLockException("Couldn't release lock", e);
     }
-    cancelHoldTimeout(lock);
+  }
+
+  /**
+   * Reports to the meters. The lock is the service and its meters are not: a registry that refuses
+   * a meter, or fails, must not leave a lock untaken, unreturned or unreleased.
+   */
+  private void report(Consumer<LockMetrics> event) {
+    try {
+      event.accept(metrics);
+    } catch (RuntimeException e) {
+      if (metricsFailed.compareAndSet(false, true)) {
+        log.warn("The lock meters could not be updated; the locks work without them. Later "
+            + "failures of the meters are not logged.", e);
+      }
+    }
+  }
+
+  /**
+   * Reports the end of this instance's hold of {@code lock}, unless it is reported already or the
+   * lock was never this instance's: a caller may release a row it found left behind through a
+   * handle of its own making.
+   */
+  private void reportEndOfHold(AcquiredLock lock, HoldEnd end) {
+    Long takenAt = heldSince.remove(lock);
+    if (takenAt != null) {
+      report(m -> m.held(lock.getLockType(), end, since(takenAt)));
+    }
+  }
+
+  /**
+   * How long this instance has held the {@code lockType} lock it holds now, or 0. Two entries of
+   * one type meet only when another instance reclaimed the first and this one has not noticed
+   * yet; the older one counts, as it is the one that is stuck.
+   */
+  private double heldAgeSeconds(LockType lockType) {
+    return heldSince.entrySet().stream()
+        .filter(held -> held.getKey().getLockType() == lockType)
+        .mapToDouble(held -> since(held.getValue()).toNanos() / 1e9)
+        .max()
+        .orElse(0);
+  }
+
+  private static Duration since(long nanoTime) {
+    return Duration.ofNanos(System.nanoTime() - nanoTime);
   }
 
   /** What a renewal found in the database. */
@@ -270,12 +369,20 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
         log.debug("Renewed lock id = {}, type = {} for another {} ms.", lock.getLockId(),
             lockType, holdTimeout);
       }
-      case EXPIRED -> throw new DbLockLostException(String.format("Cannot renew lock id=%d, "
-          + "type=%s: its lease of %d ms had already expired, so it was released instead.",
-          lock.getLockId(), lockType, holdTimeout));
-      case GONE -> throw new DbLockLostException(String.format("Cannot renew lock id=%d, type=%s: "
-          + "it is no longer held — released, or reclaimed as stale by another instance.",
-          lock.getLockId(), lockType));
+      case EXPIRED -> {
+        report(m -> m.expired(lockType, ClearedBy.HOLDER));
+        reportEndOfHold(lock, HoldEnd.EXPIRED);
+        throw new DbLockLostException(String.format("Cannot renew lock id=%d, "
+            + "type=%s: its lease of %d ms had already expired, so it was released instead.",
+            lock.getLockId(), lockType, holdTimeout));
+      }
+      case GONE -> {
+        // No expiry to count here: the instance that removed the lock has counted it.
+        reportEndOfHold(lock, HoldEnd.EXPIRED);
+        throw new DbLockLostException(String.format("Cannot renew lock id=%d, type=%s: "
+            + "it is no longer held — released, or reclaimed as stale by another instance.",
+            lock.getLockId(), lockType));
+      }
     }
   }
 
@@ -342,12 +449,21 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
    */
   private boolean reclaimStaleLock(LockType lockType) {
     try {
-      return JdbcHelper.inTransaction(jdbcTemplate, conn -> reclaimIfStale(conn, lockType));
+      return reportReclaim(lockType,
+          JdbcHelper.inTransaction(jdbcTemplate, conn -> reclaimIfStale(conn, lockType)));
     } catch (SQLException e) {
       log.warn("Failed to reclaim stale lock for {}; will retry acquisition normally.",
           lockType, e);
       return false;
     }
+  }
+
+  /** Counts the stale lock this instance removed, once that is committed. */
+  private boolean reportReclaim(LockType lockType, boolean removed) {
+    if (removed) {
+      report(m -> m.expired(lockType, ClearedBy.RECLAIM));
+    }
+    return removed;
   }
 
   private boolean reclaimIfStale(Connection conn, LockType lockType) throws SQLException {
@@ -559,10 +675,16 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
       log.warn("Releasing lock {}-{} because of timeout: {}", lock.getLockType(), lock.getLockId(),
           lockHelper.getLockHoldTimeout(lock.getLockType()));
       try {
-        releaseLock(lock, false);
+        // Only the one that removed the lock counts its expiry: when it is gone already, another
+        // instance reclaimed it, or its holder released it at the last moment.
+        if (removeLock(lock, false)) {
+          report(m -> m.expired(lock.getLockType(), ClearedBy.HOLDER));
+        }
       } catch (DbLockException e) {
         log.warn("Ignoring exception during timer-based release of the lock record {}--{}.",
             lock.getLockType(), lock.getLockId(), e);
+      } finally {
+        reportEndOfHold(lock, HoldEnd.EXPIRED);
       }
     }
 
@@ -692,8 +814,8 @@ public class DbLockServiceImpl implements DbLockService, DisposableBean {
           // Each stale row is moved in its own transaction, so a row another instance removed
           // in the meantime rolls back only its own history copy, and a row its holder renewed in
           // the meantime is left alone.
-          JdbcHelper.inTransaction(jdbcTemplate,
-              conn -> removeIfStillStale(conn, existing.id(), lockType, "Removing stale lock"));
+          reportReclaim(lockType, JdbcHelper.inTransaction(jdbcTemplate,
+              conn -> removeIfStillStale(conn, existing.id(), lockType, "Removing stale lock")));
         } catch (SQLException e) {
           log.warn("Failed to remove stale lock id={} on startup", existing.id(), e);
         }
