@@ -9,6 +9,7 @@ import java.util.EnumMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
 import org.opentmf.db.lock.model.LockType;
@@ -44,7 +45,9 @@ public class MicrometerLockMetrics implements LockMetrics {
 
   private final MeterRegistry registry;
   private final Map<LockType, Meters> meters = new ConcurrentHashMap<>();
-  private ToDoubleFunction<LockType> heldAge = lockType -> 0;
+  /** Set by the lock service, read by the registry's threads. */
+  private final AtomicReference<ToDoubleFunction<LockType>> heldAge =
+      new AtomicReference<>(lockType -> 0);
 
   public MicrometerLockMetrics(MeterRegistry registry) {
     this.registry = registry;
@@ -57,7 +60,7 @@ public class MicrometerLockMetrics implements LockMetrics {
 
   @Override
   public void heldAgeFrom(ToDoubleFunction<LockType> heldAgeSeconds) {
-    heldAge = heldAgeSeconds;
+    heldAge.set(heldAgeSeconds);
   }
 
   @Override
@@ -91,7 +94,7 @@ public class MicrometerLockMetrics implements LockMetrics {
 
   private Meters register(LockType lockType) {
     String lock = lockType.name();
-    Gauge.builder(METER_HELD_AGE, () -> heldAge.applyAsDouble(lockType))
+    Gauge.builder(METER_HELD_AGE, () -> heldAge.get().applyAsDouble(lockType))
         .tag(LOCK, lock)
         .baseUnit("seconds")
         .description("How long this instance has held the lock it holds now; 0 without one")
