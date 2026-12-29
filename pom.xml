@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.opentmf.util</groupId>
   <artifactId>opentmf-db-lock-service</artifactId>
-  <version>3.1.1-SNAPSHOT</version>
+  <version>3.2.0-SNAPSHOT</version>
   <name>opentmf-db-lock-service</name>
 
   <description>
@@ -91,6 +91,13 @@
     </dependency>
 
     <!-- Optional dependencies -->
+    <!-- The lock meters. A consumer that has Micrometer brings it itself; one that has not links
+         none of the classes that use it. -->
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-core</artifactId>
+      <optional>true</optional>
+    </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-configuration-processor</artifactId>
@@ -106,6 +113,11 @@
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-micrometer-metrics</artifactId>
       <scope>test</scope>
     </dependency>
     <dependency>

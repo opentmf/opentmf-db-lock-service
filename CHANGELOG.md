@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [3.2.0] - 2026-12-29
+
+### Added
+- **Lock meters.** Where the application has a Micrometer `MeterRegistry`, the
+  locks are on it, tagged with the lock type: how long a lock was held and
+  whether it was released or ran out (`opentmf.db.lock.held`), how long the
+  one held now has been held (`opentmf.db.lock.held.age`), how long the
+  callers that got it waited and how often it was got
+  (`opentmf.db.lock.wait`), how often a caller gave up without it and why
+  (`opentmf.db.lock.refused`), and how often a lock ran out without its
+  release and who removed it (`opentmf.db.lock.expired`). At most 75 series
+  for an instance, none for one that takes no lock. The meters add no
+  statement to the lock protocol, and a registry that fails does not affect a
+  lock. Switch them off with `management.metrics.enable.opentmf.db.lock=false`.
+  See the README's "Metrics", with alert expressions.
+- `micrometer-core` is an **optional** dependency: applications do not inherit
+  it, and without it, or without a registry, the library behaves as before.
+- `DbLockServiceImpl` has a second constructor that takes the `LockMetrics` to
+  report to. The existing one stays and reports nothing.
+
 ## [3.1.0] - 2026-11-24
 
 ### Added

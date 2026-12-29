@@ -14,6 +14,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
@@ -32,6 +34,7 @@ import org.opentmf.db.lock.config.DbLockProperties;
 import org.opentmf.db.lock.exception.DbLockException;
 import org.opentmf.db.lock.exception.DbLockLostException;
 import org.opentmf.db.lock.exception.DbLockTimeoutException;
+import org.opentmf.db.lock.metrics.MicrometerLockMetrics;
 import org.opentmf.db.lock.model.AcquiredLock;
 import org.opentmf.db.lock.model.LockType;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -164,7 +167,9 @@ class DbLockServiceImplTest {
     PreparedStatement latest = mock(PreparedStatement.class);
     when(conn.prepareStatement(startsWith("select lock_version"))).thenReturn(latest);
     when(latest.executeQuery()).thenReturn(mock(ResultSet.class));
-    DbLockServiceImpl service = new DbLockServiceImpl(jdbcTemplateFor(conn), properties());
+    MeterRegistry registry = new SimpleMeterRegistry();
+    DbLockServiceImpl service = new DbLockServiceImpl(jdbcTemplateFor(conn), properties(),
+        new MicrometerLockMetrics(registry));
 
     service.releaseLock(service.acquireLock(LockType.LOCK_X, "1"), false);
 
@@ -173,6 +178,8 @@ class DbLockServiceImplTest {
     order.verify(delete).executeUpdate();
     order.verify(conn).rollback();
     order.verify(insert).executeUpdate();
+    assertEquals(0, registry.get(MicrometerLockMetrics.METER_EXPIRED).tag("cleared_by", "reclaim")
+        .counter().count(), "the instance that removed the lock counts its expiry");
   }
 
   /**
