@@ -24,6 +24,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `DbLockServiceImpl` has a second constructor that takes the `LockMetrics` to
   report to. The existing one stays and reports nothing.
 
+### Changed
+- Spring Boot BOM 4.2.0 → 4.2.1.
+- The build requires Maven 3.10.2 or a later 3.10.x instead of 3.9.x. This
+  concerns building the library, not using it.
+- Build plugins: `maven-surefire-plugin` and `maven-failsafe-plugin` 3.7.0,
+  `maven-source-plugin` 3.5.0, `maven-enforcer-plugin` 3.8.0.
+
 ## [3.1.0] - 2026-11-24
 
 ### Added
