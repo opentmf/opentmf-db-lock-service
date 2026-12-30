@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [3.2.0] - 2026-12-29
+## [3.2.0] - 2026-12-30
 
 ### Added
 - **Lock meters.** Where the application has a Micrometer `MeterRegistry`, the
